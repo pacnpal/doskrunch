@@ -134,14 +134,7 @@ pub fn pack(opts: PackOptions) -> Result<()> {
     // purpose is intended. The output path is excluded so re-running
     // `doskrunch pack dir/OUT.EXE dir/` doesn't pack the previous SFX
     // into the new SFX (which would also break rerun determinism).
-    // Refuse a symlinked output path. `write_sfx` later calls
-    // `File::create(opts.output)` which follows symlinks, so a
-    // symlinked output would have us overwriting the link's target
-    // — possibly outside the input tree. Combined with the
-    // input-side no-follow rules, this keeps the "symlinks not
-    // followed" contract honest on the output side too. Only check
-    // if the output already exists; first-pack runs naturally have
-    // a not-yet-created output.
+    // Keep the existing no-follow contract for output paths.
     if let Ok(meta) = fs::symlink_metadata(&opts.output) {
         if meta.file_type().is_symlink() {
             bail!(
@@ -151,12 +144,8 @@ pub fn pack(opts: PackOptions) -> Result<()> {
         }
     }
     let exclude = canonicalize_for_exclude(&opts.output)?;
-    // Windows: warn loudly if the output already exists. The
-    // canonical-path fallback in `matches_exclude` won't catch NTFS
-    // hard links from inputs back to the output, so a user packing a
-    // directory that contains a hard link to the output could lose
-    // data when `File::create(output)` truncates the linked inode.
-    // On unix this is caught by the (dev, ino) inode comparison.
+    // The Windows canonical-path fallback cannot detect NTFS hard links
+    // to the previous output, so a directory walk can include them.
     #[cfg(windows)]
     if exclude.is_some() {
         eprintln!(
@@ -463,14 +452,8 @@ fn matches_exclude(candidate: &Path, exclude: Option<&Path>) -> bool {
     let Some(target) = exclude else {
         return false;
     };
-    // Hard-link detection on unix via (dev, ino). Catches the case
-    // where a walked input is a different PATH pointing at the same
-    // INODE as the output file — without this check, pack would
-    // include the input's bytes, then `File::create(output)` would
-    // truncate that same underlying inode and corrupt the input the
-    // user asked to pack. Canonical-path comparison alone wouldn't
-    // catch a hard link because hard links have distinct canonical
-    // paths.
+    // Skip aliases of the previous output during a directory walk.
+    // Canonical paths alone cannot identify two hard links on Unix.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -483,17 +466,8 @@ fn matches_exclude(candidate: &Path, exclude: Option<&Path>) -> bool {
             }
         }
     }
-    // Fallback: canonical-path equality. Catches symlinks-to-output.
-    // On non-unix (Windows) this is the ONLY check we run, and it
-    // does NOT catch NTFS hard links — a distinct input path that's
-    // a hard link to the output has a distinct canonical path, so
-    // it would slip past this check, get packed, and then be
-    // truncated when `File::create(output)` runs (corrupting the
-    // input). Closing that on Windows needs file-identity comparison
-    // via `GetFileInformationByHandle` (volume_serial_number +
-    // file_index), which is unstable in std and would otherwise need
-    // a `windows-sys` dep. Warned about in `pack()` when running on
-    // Windows with a pre-existing output; see the eprintln there.
+    // Windows falls back to path equality, so NTFS hard links
+    // can still be included as inputs. See the warning in pack().
     fs::canonicalize(candidate)
         .map(|c| c == target)
         .unwrap_or(false)
@@ -539,7 +513,19 @@ fn is_dos_reserved(mangled: &str) -> bool {
 }
 
 fn write_sfx(out: &Path, stub: &[u8], archive: &Archive) -> Result<()> {
-    let mut f = fs::File::create(out).with_context(|| format!("create {}", out.display()))?;
+    // Finish and validate the archive before replacing the destination.
+    // A private directory beside it keeps staging on the same filesystem.
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = tempfile::Builder::new()
+        .prefix(".doskrunch-")
+        .tempdir_in(parent)
+        .with_context(|| format!("stage {}", out.display()))?;
+    let staged = staging.path().join("output.exe");
+    let mut f = fs::File::create(&staged)
+        .with_context(|| format!("create staged output for {}", out.display()))?;
     f.write_all(stub)?;
     let archive_offset: u32 = stub.len().try_into().context("stub larger than 4 GiB")?;
     archive.write(&mut f)?;
@@ -550,7 +536,27 @@ fn write_sfx(out: &Path, stub: &[u8], archive: &Archive) -> Result<()> {
     if total > i32::MAX as u64 {
         bail!("output .EXE is {} bytes; DOS lseek caps at 2 GiB", total);
     }
+    match fs::symlink_metadata(out) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.permissions().readonly() {
+                bail!(
+                    "{}: refusing to replace a non-regular or read-only output",
+                    out.display()
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(meta.permissions().mode() & 0o777))?;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("stat {}", out.display())),
+    }
     f.sync_all()?;
+    // Close before renaming so Windows does not need to move an open file.
+    drop(f);
+    fs::rename(&staged, out).with_context(|| format!("replace {}", out.display()))?;
     Ok(())
 }
 
@@ -577,6 +583,33 @@ mod tests {
             run_after: None,
             max_depth: None,
         }
+    }
+
+    #[test]
+    fn invalid_run_after_keeps_previous_output_and_leaves_no_partial_file() {
+        let td = tempfile::tempdir().unwrap();
+        let small = make_input(td.path(), "a.txt", b"original");
+        let large = make_input(td.path(), "b.txt", &[0; 65_536]);
+        let valid = default_opts(td.path(), vec![small], Algorithm::Stored);
+        let output = valid.output.clone();
+        pack(valid).unwrap();
+        let original = fs::read(&output).unwrap();
+
+        let attempt = || {
+            let mut opts = default_opts(td.path(), vec![large.clone()], Algorithm::Stored);
+            opts.run_after = Some("A.EXE".into());
+            let error = pack(opts).unwrap_err();
+            assert!(format!("{error:#}").contains("run_after_offset ceiling"));
+        };
+        attempt();
+        assert_eq!(fs::read(&output).unwrap(), original);
+        pack(default_opts(td.path(), vec![large.clone()], Algorithm::Stored)).unwrap();
+        assert_ne!(fs::read(&output).unwrap(), original);
+
+        fs::remove_file(&output).unwrap();
+        attempt();
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(td.path()).unwrap().count(), 2);
     }
 
     #[test]
