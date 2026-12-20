@@ -5,6 +5,8 @@ Notable changes per release. The [Unreleased] section tracks what's on
 
 ## [Unreleased]
 
+## [v1.2.1] — 2026-12-20
+
 ### Fixed
 
 - **`pack` keeps the previous output when packing fails.** A failed pack (for
@@ -13,6 +15,12 @@ Notable changes per release. The [Unreleased] section tracks what's on
   new SFX in a private folder beside the output and renames it into place only
   when it is complete. A replaced output keeps its Unix permissions, and a
   read-only or non-regular output is refused instead of replaced.
+
+### Changed
+
+- **Dependency updates.** cc 1.4.4, clap 4.6.6, crc32fast 1.5.1, anyhow
+  1.0.104, libc 0.2.189, and softprops/action-gh-release 3.0.3 for the release
+  workflow. Packed output is byte-identical to v1.2.0 for every algorithm.
 
 ## [v1.2.0] — 2026-05-20
 
