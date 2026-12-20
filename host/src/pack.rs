@@ -612,6 +612,28 @@ mod tests {
         assert_eq!(fs::read_dir(td.path()).unwrap().count(), 2);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn replacing_output_keeps_its_mode_and_refuses_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = tempfile::tempdir().unwrap();
+        let input = make_input(td.path(), "a.txt", b"x");
+        let opts = || default_opts(td.path(), vec![input.clone()], Algorithm::Stored);
+        let output = opts().output;
+        pack(opts()).unwrap();
+
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o751)).unwrap();
+        pack(opts()).unwrap();
+        assert_eq!(fs::metadata(&output).unwrap().permissions().mode() & 0o777, 0o751);
+
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o444)).unwrap();
+        let before = fs::read(&output).unwrap();
+        let err = pack(opts()).unwrap_err();
+        assert!(format!("{err:#}").contains("read-only"), "got: {err:#}");
+        assert_eq!(fs::read(&output).unwrap(), before);
+        assert_eq!(fs::read_dir(td.path()).unwrap().count(), 2);
+    }
+
     #[test]
     fn rejects_lzma_on_8086_and_286() {
         for target in [TargetTier::I8086, TargetTier::I286] {
@@ -833,10 +855,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pack_bails_when_output_is_a_symlink() {
-        // `File::create(output)` follows symlinks, so allowing a
-        // symlinked output would have us overwriting the link's
-        // target — possibly outside the input tree. Bail at pack()
-        // entry; tested here by invoking the public pack() API.
+        // A symlinked output could point outside the input tree, so
+        // pack() refuses it at entry rather than replacing the link.
+        // Tested here by invoking the public pack() API.
         let td = tempfile::tempdir().unwrap();
         let real = td.path().join("real.bin");
         fs::write(&real, b"target").unwrap();
@@ -860,8 +881,7 @@ mod tests {
     fn pack_bails_when_input_is_hard_link_to_output() {
         // Hard link → distinct path, same inode. Canonical-path
         // comparison alone would miss this; the (dev, ino) check
-        // catches it so File::create on the output can't truncate
-        // the input file the user asked to pack.
+        // catches it so the previous SFX isn't packed into the new one.
         let td = tempfile::tempdir().unwrap();
         let out = td.path().join("OUT.EXE");
         fs::write(&out, b"\x4d\x5afakeexe").unwrap();
