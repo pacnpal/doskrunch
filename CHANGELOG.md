@@ -5,6 +5,15 @@ Notable changes per release. The [Unreleased] section tracks what's on
 
 ## [Unreleased]
 
+### Fixed
+
+- **`pack` keeps the previous output when packing fails.** A failed pack (for
+  example a `--run-after` archive past the 64 KiB offset ceiling) used to leave
+  the existing output cut down to its DOS stub. Pack now writes and checks the
+  new SFX in a private folder beside the output and renames it into place only
+  when it is complete. A replaced output keeps its Unix permissions, and a
+  read-only or non-regular output is refused instead of replaced.
+
 ## [v1.2.0] — 2026-05-20
 
 ### Added

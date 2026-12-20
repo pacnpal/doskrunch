@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 anyhow = "1"
+tempfile = "3"
 crc32fast = "1.4"
 # libc gives us `O_NOFOLLOW` for pack.rs's no-follow input read on
 # unix targets. Already in our transitive dep set; promoted to a
@@ -31,7 +32,6 @@ lzma-rust = "0.1"
 cc = "1.0"
 
 [dev-dependencies]
-tempfile = "3"
 flate2 = "1.0"
 filetime = "0.2"
 libc = "0.2"
