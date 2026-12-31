@@ -2,7 +2,7 @@ name: release
 
 # Triggered on tag push (`v*`) — that's the canonical release path —
 # plus workflow_dispatch so you can dry-run the matrix from the
-# Actions tab against any branch. The workflow_dispatch run does NOT
+# Actions tab against a branch or tag. The workflow_dispatch run does NOT
 # create a GitHub Release; it just builds the artifacts and uploads
 # them as build artifacts so a maintainer can sanity-check.
 on:
@@ -118,7 +118,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Only publish on a real tag push. workflow_dispatch builds the
     # matrix above for dry-running but doesn't create a Release.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     # contents:write needed for the Release creation. Scoped to this
     # one job so the rest of the workflow stays read-only.
     permissions:
